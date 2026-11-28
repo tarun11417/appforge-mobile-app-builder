@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
 import {
   ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, Code2, FileText,
@@ -36,19 +36,35 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const objectUrls = useRef(new Set<string>());
+
+  useEffect(() => () => {
+    objectUrls.current.forEach((url) => URL.revokeObjectURL(url));
+    objectUrls.current.clear();
+  }, []);
 
   function addFiles(event: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.target.files ?? []);
-    setAttachments((current) => [
-      ...current,
-      ...files.map((file) => ({
+    const newAttachments = files.map((file) => {
+      const url = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
+      if (url) objectUrls.current.add(url);
+      return {
         id: `${file.name}-${file.lastModified}-${Math.random()}`,
         name: file.name,
         type: file.type,
-        url: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
-      })),
-    ]);
+        url,
+      };
+    });
+    setAttachments((current) => [...current, ...newAttachments]);
     event.target.value = "";
+  }
+
+  function removeAttachment(attachment: Attachment) {
+    if (attachment.url) {
+      URL.revokeObjectURL(attachment.url);
+      objectUrls.current.delete(attachment.url);
+    }
+    setAttachments((current) => current.filter((item) => item.id !== attachment.id));
   }
 
   function submitPrompt(event: FormEvent<HTMLFormElement>) {
@@ -107,7 +123,7 @@ export default function Home() {
             {attachments.map((file) => <div className="attachment" key={file.id}>
               {file.url ? <img src={file.url} alt="" /> : <span className="file-icon"><FileText size={16} /></span>}
               <span className="attachment-name">{file.name}</span>
-              <button type="button" aria-label={`Remove ${file.name}`} onClick={() => setAttachments((current) => current.filter((item) => item.id !== file.id))}><X size={14} /></button>
+              <button type="button" aria-label={`Remove ${file.name}`} onClick={() => removeAttachment(file)}><X size={14} /></button>
             </div>)}
           </div>}
           <div className="prompt-footer">
