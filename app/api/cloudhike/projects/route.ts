@@ -1,10 +1,24 @@
-import { desc, eq } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, desc, eq } from "drizzle-orm";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { db, appProjects } from "@/db";
+import { appProjectAssets, appProjects, db } from "@/db";
 import { CLOUDHIKE_SESSION_COOKIE, getCloudHikeSession } from "@/lib/cloudhike-auth";
+import { createUploadUrl } from "@/lib/s3";
 
 export const runtime = "nodejs";
+
+const MAX_ASSET_COUNT = 8;
+const MAX_ASSET_SIZE = 10 * 1024 * 1024;
+const MAX_TOTAL_SIZE = 30 * 1024 * 1024;
+const allowedTypes: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "application/pdf": "pdf",
+  "text/plain": "txt",
+  "text/markdown": "md",
+};
 
 async function authenticatedUser() {
   const token = (await cookies()).get(CLOUDHIKE_SESSION_COOKIE)?.value;
@@ -20,8 +34,10 @@ export async function GET() {
       .where(eq(appProjects.userId, user.id))
       .orderBy(desc(appProjects.createdAt));
     return NextResponse.json({ projects: rows.map((project) => ({
+      id: project.id,
       title: project.title,
       description: project.description,
+      status: project.status,
       tone: "blue",
       icon: "✦",
       updated: `Created ${new Intl.DateTimeFormat("en", { dateStyle: "medium" }).format(project.createdAt)}`,
@@ -32,32 +48,81 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const input: unknown = await request.json().catch(() => null);
-  if (!input || typeof input !== "object") {
-    return NextResponse.json({ error: "Add a description for your app idea." }, { status: 400 });
-  }
-  const { title, description } = input as Record<string, unknown>;
-  if (typeof title !== "string" || !title.trim() || title.length > 80 || typeof description !== "string" || !description.trim() || description.length > 5000) {
-    return NextResponse.json({ error: "Your idea must have a title and a description under 5,000 characters." }, { status: 400 });
-  }
-
   try {
     const user = await authenticatedUser();
-    if (!user) return NextResponse.json({ error: "Your session expired. Please sign in again." }, { status: 401 });
-    const [project] = await db.insert(appProjects).values({
-      userId: user.id,
-      title: title.trim(),
-      description: description.trim(),
-    }).returning();
-    if (!project) throw new Error("Project insert did not return a row.");
-    return NextResponse.json({ project: {
-      title: project.title,
-      description: project.description,
-      tone: "blue",
-      icon: "✦",
-      updated: "Created just now",
-    } }, { status: 201 });
+    if (!user) return NextResponse.json({ error: "Please sign in to create a project." }, { status: 401 });
+
+    const input: unknown = await request.json().catch(() => null);
+    if (!input || typeof input !== "object") {
+      return NextResponse.json({ error: "Add a description for your app idea." }, { status: 400 });
+    }
+    const { prompt, assets } = input as Record<string, unknown>;
+    if (typeof prompt !== "string" || !prompt.trim() || prompt.trim().length > 5000) {
+      return NextResponse.json({ error: "Your idea must be between 1 and 5,000 characters." }, { status: 400 });
+    }
+    if (!Array.isArray(assets) || assets.length > MAX_ASSET_COUNT) {
+      return NextResponse.json({ error: `Attach no more than ${MAX_ASSET_COUNT} files.` }, { status: 400 });
+    }
+
+    const files: { id: string; name: string; type: string; size: number; extension: string }[] = [];
+    let totalSize = 0;
+    for (const asset of assets) {
+      if (!asset || typeof asset !== "object") {
+        return NextResponse.json({ error: "One of the selected files is invalid." }, { status: 400 });
+      }
+      const { id, name, type, size } = asset as Record<string, unknown>;
+      const extension = typeof type === "string" ? allowedTypes[type] : undefined;
+      if (typeof id !== "string" || !/^[\w-]{1,80}$/.test(id) || typeof name !== "string" || !name.trim() || typeof type !== "string" || !extension || !Number.isInteger(size) || (size as number) <= 0 || (size as number) > MAX_ASSET_SIZE) {
+        return NextResponse.json({ error: "Use JPEG, PNG, WebP, PDF, Markdown, or text files up to 10 MB each." }, { status: 415 });
+      }
+      totalSize += size as number;
+      files.push({
+        id,
+        name: name.replace(/[\\/\u0000-\u001f]/g, "_").trim().slice(0, 180),
+        type,
+        size: size as number,
+        extension,
+      });
+    }
+    if (totalSize > MAX_TOTAL_SIZE) {
+      return NextResponse.json({ error: "Selected files must total 30 MB or less." }, { status: 413 });
+    }
+
+    const title = prompt.trim().split(/[.!?\n]/)[0].slice(0, 80) || "New project";
+    const result = await db.transaction(async (tx) => {
+      const [project] = await tx.insert(appProjects).values({
+        userId: user.id,
+        title,
+        description: prompt.trim(),
+        status: files.length ? "uploading" : "ready",
+      }).returning();
+      if (!project) throw new Error("Project could not be created.");
+
+      if (!files.length) return { project, uploads: [] as { assetId: string; url: string; type: string }[] };
+
+      const rows = files.map((file) => ({
+        attachmentId: file.id,
+        projectId: project.id,
+        storageKey: `users/${user.id.replace(/[^a-zA-Z0-9_-]/g, "_")}/projects/${project.id}/${randomUUID()}.${file.extension}`,
+        fileName: file.name,
+        contentType: file.type,
+        size: file.size,
+      }));
+      const inserted = await tx.insert(appProjectAssets).values(rows).returning({ storageKey: appProjectAssets.storageKey, contentType: appProjectAssets.contentType });
+      const attachmentIds = new Map(rows.map((row) => [row.storageKey, row.attachmentId]));
+      const uploads = await Promise.all(inserted.map(async (asset, index) => ({
+        attachmentId: attachmentIds.get(asset.storageKey) ?? files[index].id,
+        url: await createUploadUrl(asset.storageKey, asset.contentType),
+        type: asset.contentType,
+      })));
+      return { project, uploads };
+    });
+
+    return NextResponse.json({
+      project: { id: result.project.id, title: result.project.title, status: result.project.status },
+      uploads: result.uploads,
+    }, { status: 201 });
   } catch {
-    return NextResponse.json({ error: "Unable to save your project. Please try again." }, { status: 503 });
+    return NextResponse.json({ error: "Unable to create the project. Please try again." }, { status: 503 });
   }
 }

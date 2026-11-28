@@ -2,16 +2,24 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
+import { useRouter } from "next/navigation";
 import {
-  ArrowDown, ArrowRight, ArrowUp, Check, Code2, FileText,
+  AlertCircle, ArrowDown, ArrowRight, ArrowUp, Code2, FileText, LoaderCircle,
   ImagePlus, Layers3, LayoutDashboard, Menu, MessageSquareText,
   Paperclip, Plus, Sparkles, WandSparkles, X,
 } from "lucide-react";
 import { AuthDialog } from "@/components/auth-dialog";
 import type { AuthMode, AuthResult, SocialProvider } from "@/components/auth-dialog";
 
-type Attachment = { id: string; name: string; type: string; url?: string };
-type Project = { title: string; description: string; tone: string; icon: string; updated: string };
+type Attachment = { id: string; name: string; type: string; file: File; url?: string };
+type Project = { id?: number; title: string; description: string; status?: string; tone: string; icon: string; updated: string };
+
+const allowedAssetTypes = new Set([
+  "image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain", "text/markdown",
+]);
+const maxAssetSize = 10 * 1024 * 1024;
+const maxAssetCount = 8;
+const maxTotalAssetSize = 30 * 1024 * 1024;
 
 const suggestions = [
   { icon: "✦", label: "A mindful habit tracker", prompt: "Build a mindful habit tracker with daily streaks, gentle reminders, and a calming progress view." },
@@ -26,6 +34,7 @@ const showcase: Project[] = [
 ];
 
 export default function Home() {
+  const router = useRouter();
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [isSignedIn, setIsSignedIn] = useState(false);
@@ -37,9 +46,11 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sessionLoaded, setSessionLoaded] = useState(false);
+  const [sendStatus, setSendStatus] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const objectUrls = useRef(new Set<string>());
   const pendingPrompt = useRef<string | null>(null);
+  const sending = useRef(false);
 
   const loadProjects = useCallback(async () => {
     try {
@@ -52,30 +63,83 @@ export default function Home() {
     }
   }, []);
 
-  const continuePrompt = useCallback(async (value: string) => {
-    const title = value.trim().split(/[.!?\n]/)[0].slice(0, 32) || "New project";
+  const createProject = useCallback(async (value: string, afterAuthentication = false) => {
+    if (!authUser && !afterAuthentication) {
+      pendingPrompt.current = value;
+      setAuthMode("sign-in");
+      setAuthDialogOpen(true);
+      return;
+    }
+    if (sending.current) return;
+    sending.current = true;
+    setNotice("");
+    setSendStatus("Creating your project…");
+    let projectId: number | undefined;
     try {
       const response = await fetch("/api/cloudhike/projects", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ title, description: value.trim() }),
+        body: JSON.stringify({
+          prompt: value.trim(),
+          assets: attachments.map(({ id, name, type, file }) => ({ id, name, type, size: file.size })),
+        }),
       });
-      const result = await response.json().catch(() => null) as { project?: Project; error?: string } | null;
-      if (!response.ok || !result?.project) throw new Error(result?.error || "Unable to save your project. Please try again.");
-      setProjects((current) => [result.project!, ...current]);
-      setPrompt(value);
-      setNotice("Your idea is ready in My projects.");
+      const result = await response.json().catch(() => null) as {
+        project?: { id: number; status: string };
+        uploads?: { attachmentId: string; url: string; type: string }[];
+        error?: string;
+      } | null;
+      if (response.status === 401) {
+        pendingPrompt.current = value;
+        setAuthMode("sign-in");
+        setAuthDialogOpen(true);
+        return;
+      }
+      if (!response.ok || !result?.project) throw new Error(result?.error || "Unable to create the project. Please try again.");
+      projectId = result.project.id;
+
+      if (attachments.length) {
+        const uploads = result.uploads ?? [];
+        if (uploads.length !== attachments.length) throw new Error("The upload could not be started. Please try again.");
+        for (const [index, target] of uploads.entries()) {
+          const attachment = attachments.find((item) => item.id === target.attachmentId);
+          if (!attachment) throw new Error("A selected file could not be matched for upload.");
+          setSendStatus(`Uploading reference assets (${index + 1}/${uploads.length})…`);
+          const uploaded = await fetch(target.url, {
+            method: "PUT",
+            headers: { "content-type": attachment.type },
+            body: attachment.file,
+          });
+          if (!uploaded.ok) throw new Error(`Upload failed for ${attachment.name}. Please try again.`);
+        }
+        setSendStatus("Verifying your reference assets…");
+        const finished = await fetch(`/api/cloudhike/projects/${projectId}/complete`, { method: "POST" });
+        const completion = await finished.json().catch(() => null) as { error?: string } | null;
+        if (!finished.ok) throw new Error(completion?.error || "Unable to finish uploading your assets.");
+      }
+
+      setSendStatus("Project created. Opening your workspace…");
+      router.push(`/workspace/${projectId}`);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Unable to save your project. Please try again.");
+      if (projectId) {
+        await fetch(`/api/cloudhike/projects/${projectId}/fail`, { method: "POST" }).catch(() => undefined);
+      }
+    } finally {
+      sending.current = false;
+      setSendStatus("");
     }
-  }, []);
+  }, [attachments, authUser, router]);
 
   useEffect(() => {
     let active = true;
     async function loadSession() {
       try {
         const response = await fetch("/api/cloudhike/auth/session", { cache: "no-store" });
-        if (!response.ok) return;
+        if (!response.ok) {
+          const result = await response.json().catch(() => null) as { error?: string } | null;
+          throw new Error(result?.error || "Unable to check your sign-in status.");
+        }
         const session = await response.json() as { user?: AuthResult["user"] | null; credits?: number };
         if (!active) return;
         if (!session.user) {
@@ -93,17 +157,21 @@ export default function Home() {
         const queuedPrompt = window.sessionStorage.getItem("appforge-pending-prompt");
         if (queuedPrompt) {
           window.sessionStorage.removeItem("appforge-pending-prompt");
-          void continuePrompt(queuedPrompt);
+          void createProject(queuedPrompt, true);
         }
-      } catch {
-        // The signed-out page remains available if the session check fails.
+      } catch (error) {
+        if (active) {
+          setNotice(error instanceof Error
+            ? `Sign-in check failed: ${error.message}`
+            : "Sign-in check failed. Please try again.");
+        }
       } finally {
         if (active) setSessionLoaded(true);
       }
     }
     void loadSession();
     return () => { active = false; };
-  }, [continuePrompt, loadProjects]);
+  }, [createProject, loadProjects]);
 
   useEffect(() => () => {
     objectUrls.current.forEach((url) => URL.revokeObjectURL(url));
@@ -112,18 +180,33 @@ export default function Home() {
 
   function addFiles(event: ChangeEvent<HTMLInputElement>) {
     const files = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    if (attachments.length + files.length > maxAssetCount) {
+      setNotice(`Attach up to ${maxAssetCount} files per project.`);
+      return;
+    }
+    if (files.some((file) => !allowedAssetTypes.has(file.type) || file.size <= 0 || file.size > maxAssetSize)) {
+      setNotice("Choose JPEG, PNG, WebP, PDF, Markdown, or text files up to 10 MB each.");
+      return;
+    }
+    const totalSize = attachments.reduce((sum, item) => sum + item.file.size, 0) + files.reduce((sum, file) => sum + file.size, 0);
+    if (totalSize > maxTotalAssetSize) {
+      setNotice("Selected files must total 30 MB or less.");
+      return;
+    }
     const newAttachments = files.map((file) => {
       const url = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
       if (url) objectUrls.current.add(url);
       return {
-        id: `${file.name}-${file.lastModified}-${Math.random()}`,
+        id: crypto.randomUUID(),
         name: file.name,
         type: file.type,
+        file,
         url,
       };
     });
     setAttachments((current) => [...current, ...newAttachments]);
-    event.target.value = "";
+    setNotice("");
   }
 
   function removeAttachment(attachment: Attachment) {
@@ -140,14 +223,14 @@ export default function Home() {
     if (!value || !sessionLoaded) return;
     if (!authUser) {
       pendingPrompt.current = value;
-      setAuthMode("sign-up");
+      setAuthMode("sign-in");
       setAuthDialogOpen(true);
       return;
     }
-    continuePrompt(value);
+    void createProject(value);
   }
 
-  function completeAuthentication(result: AuthResult) {
+  const completeAuthentication = useCallback((result: AuthResult) => {
     setAuthUser(result.user);
     setCredits(result.credits);
     setIsSignedIn(true);
@@ -155,16 +238,37 @@ export default function Home() {
     const queuedPrompt = pendingPrompt.current ?? window.sessionStorage.getItem("appforge-pending-prompt");
     pendingPrompt.current = null;
     window.sessionStorage.removeItem("appforge-pending-prompt");
-    if (queuedPrompt) void continuePrompt(queuedPrompt);
+    if (queuedPrompt) void createProject(queuedPrompt, true);
     else void loadProjects();
-  }
+  }, [createProject, loadProjects]);
 
   function startSocialSignIn(provider: SocialProvider) {
     if (pendingPrompt.current) {
       window.sessionStorage.setItem("appforge-pending-prompt", pendingPrompt.current);
     }
-    window.location.assign(`/api/cloudhike/auth/social/${provider}`);
+    return window.open(
+      `/api/cloudhike/auth/social/${provider}`,
+      `appforge-${provider}-sign-in`,
+      "popup,width=480,height=680,resizable,scrollbars",
+    ) !== null;
   }
+
+  useEffect(() => {
+    async function handleSocialSignIn(event: MessageEvent) {
+      if (event.origin !== window.location.origin || !event.data || typeof event.data !== "object" || !("type" in event.data) || event.data.type !== "appforge-cloudhike-auth-complete") return;
+      try {
+        const response = await fetch("/api/cloudhike/auth/session", { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not load your new session.");
+        const session = await response.json() as { user?: AuthResult["user"] | null; credits?: number };
+        if (!session.user) throw new Error("Could not verify your new session.");
+        completeAuthentication({ user: session.user, credits: Number.isInteger(session.credits) ? session.credits! : 0 });
+      } catch {
+        setNotice("Sign-in completed, but AppForge couldn’t refresh your session. Please try again.");
+      }
+    }
+    window.addEventListener("message", handleSocialSignIn);
+    return () => window.removeEventListener("message", handleSocialSignIn);
+  }, [completeAuthentication]);
 
   async function signOut() {
     await fetch("/api/cloudhike/auth/sign-out", { method: "POST" }).catch(() => undefined);
@@ -220,26 +324,27 @@ export default function Home() {
 
         <form className="prompt-card" onSubmit={submitPrompt}>
           <label className="sr-only" htmlFor="idea-prompt">Describe the app you want to build</label>
-          <textarea id="idea-prompt" value={prompt} onChange={(event) => { setPrompt(event.target.value); setNotice(""); }} placeholder="I want to build an app that…" rows={3} />
+          <textarea id="idea-prompt" value={prompt} onChange={(event) => { setPrompt(event.target.value); setNotice(""); }} placeholder="I want to build an app that…" rows={3} disabled={Boolean(sendStatus)} />
           {attachments.length > 0 && <div className="attachment-list" aria-label="Attached files">
             {attachments.map((file) => <div className="attachment" key={file.id}>
               {file.url ? <img src={file.url} alt="" /> : <span className="file-icon"><FileText size={16} /></span>}
               <span className="attachment-name">{file.name}</span>
-              <button type="button" aria-label={`Remove ${file.name}`} onClick={() => removeAttachment(file)}><X size={14} /></button>
+              <button type="button" aria-label={`Remove ${file.name}`} disabled={Boolean(sendStatus)} onClick={() => removeAttachment(file)}><X size={14} /></button>
             </div>)}
           </div>}
           <div className="prompt-footer">
             <div className="prompt-tools">
-              <button type="button" className="attach-button" onClick={() => fileInput.current?.click()}><Paperclip size={16} /><span>Attach</span></button>
+              <button type="button" className="attach-button" disabled={Boolean(sendStatus)} onClick={() => fileInput.current?.click()}><Paperclip size={16} /><span>{attachments.length ? `Attach (${attachments.length})` : "Attach"}</span></button>
               <span className="tool-divider" />
               <span className="prompt-hint"><WandSparkles size={15} /> AI app builder</span>
             </div>
-            <button className="send-button" type="submit" disabled={!prompt.trim() || !sessionLoaded} aria-label="Send prompt"><ArrowUp size={19} /></button>
+            <button className="send-button" type="submit" disabled={!prompt.trim() || !sessionLoaded || Boolean(sendStatus)} aria-label="Send prompt">{sendStatus ? <LoaderCircle size={18} className="spinner" /> : <ArrowUp size={19} />}</button>
           </div>
-          <input ref={fileInput} type="file" multiple accept="image/*,.pdf,.txt,.md,.fig,.sketch" className="sr-only" onChange={addFiles} />
+          <input ref={fileInput} type="file" multiple accept="image/jpeg,image/png,image/webp,application/pdf,text/plain,text/markdown,.md" className="sr-only" onChange={addFiles} />
         </form>
         <div className="prompt-footnote"><span className="secure-dot" /> Start with a sentence. Refine as you go.</div>
-        {notice && <div className="notice" role="status"><Check size={15} />{notice}{!authUser && <button onClick={() => openAuth("sign-in")}>Sign in <ArrowRight size={13} /></button>}</div>}
+        {sendStatus && <div className="notice" role="status"><LoaderCircle size={14} className="spinner" />{sendStatus}</div>}
+        {notice && <div className="notice notice-error" role="alert"><AlertCircle size={15} />{notice}{!authUser && <button onClick={() => openAuth("sign-in")}>Sign in <ArrowRight size={13} /></button>}</div>}
 
         <div className="suggestions">
           <div className="suggestions-heading"><span>NEED A LITTLE INSPIRATION?</span><ArrowDown size={13} /></div>
