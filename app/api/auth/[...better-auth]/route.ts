@@ -1,4 +1,11 @@
-import { auth } from "@/lib/auth";
-import { toNextJsHandler } from "better-auth/next-js";
+import { NextResponse } from "next/server";
 
-export const { GET, POST } = toNextJsHandler(auth);
+function retiredAuthEndpoint() {
+  return NextResponse.json(
+    { error: "This authentication endpoint has been retired. Use the AppForge CloudHike sign-in flow." },
+    { status: 410 },
+  );
+}
+
+export const GET = retiredAuthEndpoint;
+export const POST = retiredAuthEndpoint;
