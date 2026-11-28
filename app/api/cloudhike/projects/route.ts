@@ -20,6 +20,20 @@ const allowedTypes: Record<string, string> = {
   "text/markdown": "md",
 };
 
+function projectTitleFromPrompt(prompt: string) {
+  const idea = prompt.trim()
+    .replace(/^(?:please\s+)?(?:i\s+(?:want|would\s+like)\s+to\s+)?(?:build|create|make|design)\s+(?:me\s+)?(?:an?\s+)?(?:app\s+(?:for|that\s+)?|mobile\s+app\s+(?:for|that\s+)?|)(?:called\s+)?/i, "")
+    .split(/[,.;!?\n]|\s+(?:with|that|featuring|including)\s+/i)[0]
+    .trim()
+    .replace(/^(?:a|an|the)\s+/i, "");
+  if (!idea) return "My App";
+  const words = idea.split(/\s+/).slice(0, 6);
+  const title = words.map((word) => word.length <= 3 && word === word.toLowerCase()
+    ? word.toUpperCase()
+    : word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+  return title.slice(0, 56).trim() || "My App";
+}
+
 async function authenticatedUser() {
   const token = (await cookies()).get(CLOUDHIKE_SESSION_COOKIE)?.value;
   return token ? getCloudHikeSession(token) : null;
@@ -88,7 +102,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Selected files must total 30 MB or less." }, { status: 413 });
     }
 
-    const title = prompt.trim().split(/[.!?\n]/)[0].slice(0, 80) || "New project";
+    const title = projectTitleFromPrompt(prompt);
     const result = await db.transaction(async (tx) => {
       const [project] = await tx.insert(appProjects).values({
         userId: user.id,

@@ -51,6 +51,7 @@ export default function Home() {
   const objectUrls = useRef(new Set<string>());
   const pendingPrompt = useRef<string | null>(null);
   const sending = useRef(false);
+  const createProjectRef = useRef<((value: string, afterAuthentication?: boolean) => Promise<void>) | null>(null);
 
   const loadProjects = useCallback(async () => {
     try {
@@ -130,6 +131,7 @@ export default function Home() {
       setSendStatus("");
     }
   }, [attachments, authUser, router]);
+  createProjectRef.current = createProject;
 
   useEffect(() => {
     let active = true;
@@ -157,7 +159,7 @@ export default function Home() {
         const queuedPrompt = window.sessionStorage.getItem("appforge-pending-prompt");
         if (queuedPrompt) {
           window.sessionStorage.removeItem("appforge-pending-prompt");
-          void createProject(queuedPrompt, true);
+          void createProjectRef.current?.(queuedPrompt, true);
         }
       } catch (error) {
         if (active) {
@@ -171,7 +173,7 @@ export default function Home() {
     }
     void loadSession();
     return () => { active = false; };
-  }, [createProject, loadProjects]);
+  }, [loadProjects]);
 
   useEffect(() => () => {
     objectUrls.current.forEach((url) => URL.revokeObjectURL(url));
