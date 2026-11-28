@@ -22,7 +22,7 @@ type AuthDialogProps = {
   onOpenChange: (open: boolean) => void;
   onModeChange: (mode: AuthMode) => void;
   onAuthenticated: (result: AuthResult) => void;
-  onSocialSignIn: (provider: SocialProvider) => void;
+  onSocialSignIn: (provider: SocialProvider) => boolean;
 };
 
 export function AuthDialog({
@@ -102,10 +102,10 @@ export function AuthDialog({
           {isSignUp && <div className="mt-4 flex items-center gap-2 rounded-lg border border-[#e4f1e9] bg-[#f5fbf7] px-3 py-2.5 text-[11px] font-medium text-[#44815e]"><span className="grid size-5 place-items-center rounded-full bg-[#e4f3e9]"><Check size={12} /></span>100 free credits are added once when your account is created.</div>}
 
           <div className="mt-5 grid grid-cols-2 gap-2.5">
-            <button type="button" onClick={() => onSocialSignIn("google")} className="flex h-10 items-center justify-center gap-2 rounded-lg border border-[#e7e6ed] bg-white text-[11px] font-semibold text-[#44454d] transition hover:border-[#c9c6dc] hover:bg-[#fcfcfe]">
+            <button type="button" onClick={() => { if (!onSocialSignIn("google")) setError("Allow pop-ups for AppForge, then try Google sign-in again."); }} className="flex h-10 items-center justify-center gap-2 rounded-lg border border-[#e7e6ed] bg-white text-[11px] font-semibold text-[#44454d] transition hover:border-[#c9c6dc] hover:bg-[#fcfcfe]">
               <span className="font-bold text-[15px] text-[#4285f4]">G</span>Google
             </button>
-            <button type="button" onClick={() => onSocialSignIn("github")} className="flex h-10 items-center justify-center gap-2 rounded-lg border border-[#e7e6ed] bg-white text-[11px] font-semibold text-[#44454d] transition hover:border-[#c9c6dc] hover:bg-[#fcfcfe]">
+            <button type="button" onClick={() => { if (!onSocialSignIn("github")) setError("Allow pop-ups for AppForge, then try GitHub sign-in again."); }} className="flex h-10 items-center justify-center gap-2 rounded-lg border border-[#e7e6ed] bg-white text-[11px] font-semibold text-[#44454d] transition hover:border-[#c9c6dc] hover:bg-[#fcfcfe]">
               <Github size={16} />GitHub
             </button>
           </div>

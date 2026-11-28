@@ -29,6 +29,18 @@ export const appProjects = pgTable("app_projects", {
   userId: text("user_id").notNull().references(() => userCredits.userId, { onDelete: "cascade" }),
   title: text("title").notNull(),
   description: text("description").notNull(),
+  status: text("status").notNull().default("ready"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+});
+
+export const appProjectAssets = pgTable("app_project_assets", {
+  id: serial("id").primaryKey(),
+  projectId: integer("project_id").notNull().references(() => appProjects.id, { onDelete: "cascade" }),
+  storageKey: text("storage_key").notNull().unique(),
+  fileName: text("file_name").notNull(),
+  contentType: text("content_type").notNull(),
+  size: integer("size").notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 

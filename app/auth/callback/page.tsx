@@ -35,6 +35,11 @@ export default function AuthCallbackPage() {
           const result = await response.json().catch(() => null) as { error?: string } | null;
           throw new Error(result?.error || "Unable to complete sign-in.");
         }
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage({ type: "appforge-cloudhike-auth-complete" }, window.location.origin);
+          window.close();
+          return;
+        }
         router.replace("/");
         router.refresh();
       })

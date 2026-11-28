@@ -152,3 +152,7 @@
   .credit-count { padding: 6px 7px; font-size: 9px; }
   .sign-out-label { display: none; }
 }
+
+.notice-error { color: #a54242; }
+.spinner { animation: appforge-spin 1s linear infinite; }
+@keyframes appforge-spin { to { transform: rotate(360deg); } }
