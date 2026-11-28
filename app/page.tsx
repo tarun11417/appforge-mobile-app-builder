@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
 import {
-  ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, Code2, FileText,
-  ImagePlus, Layers3, LayoutDashboard, Link2, Menu, MessageSquareText,
+  ArrowDown, ArrowRight, ArrowUp, Check, Code2, FileText,
+  ImagePlus, Layers3, LayoutDashboard, Menu, MessageSquareText,
   Paperclip, Plus, Sparkles, WandSparkles, X,
 } from "lucide-react";
+import { AuthDialog } from "@/components/auth-dialog";
+import type { AuthMode, AuthResult, SocialProvider } from "@/components/auth-dialog";
 
 type Attachment = { id: string; name: string; type: string; url?: string };
 type Project = { title: string; description: string; tone: string; icon: string; updated: string };
@@ -23,20 +25,85 @@ const showcase: Project[] = [
   { title: "Pocket Pantry", description: "Turn what’s in your kitchen into something worth looking forward to.", tone: "peach", icon: "◒", updated: "Food & drink · 986 remixes" },
 ];
 
-const starterProjects: Project[] = [
-  { title: "Sunday Studio", description: "A mindful space to plan your week.", tone: "lavender", icon: "✳", updated: "Edited 2 hours ago" },
-  { title: "Pocket Pantry", description: "Recipes made from what you have.", tone: "peach", icon: "◒", updated: "Edited yesterday" },
-];
-
 export default function Home() {
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [isSignedIn, setIsSignedIn] = useState(false);
-  const [projects, setProjects] = useState(starterProjects);
+  const [authUser, setAuthUser] = useState<AuthResult["user"] | null>(null);
+  const [credits, setCredits] = useState(0);
+  const [authDialogOpen, setAuthDialogOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<AuthMode>("sign-in");
+  const [projects, setProjects] = useState<Project[]>([]);
   const [notice, setNotice] = useState("");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sessionLoaded, setSessionLoaded] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const objectUrls = useRef(new Set<string>());
+  const pendingPrompt = useRef<string | null>(null);
+
+  const loadProjects = useCallback(async () => {
+    try {
+      const response = await fetch("/api/cloudhike/projects", { cache: "no-store" });
+      if (!response.ok) return;
+      const data = await response.json() as { projects?: Project[] };
+      setProjects(Array.isArray(data.projects) ? data.projects : []);
+    } catch {
+      // Keep the workspace usable if loading projects fails temporarily.
+    }
+  }, []);
+
+  const continuePrompt = useCallback(async (value: string) => {
+    const title = value.trim().split(/[.!?\n]/)[0].slice(0, 32) || "New project";
+    try {
+      const response = await fetch("/api/cloudhike/projects", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title, description: value.trim() }),
+      });
+      const result = await response.json().catch(() => null) as { project?: Project; error?: string } | null;
+      if (!response.ok || !result?.project) throw new Error(result?.error || "Unable to save your project. Please try again.");
+      setProjects((current) => [result.project!, ...current]);
+      setPrompt(value);
+      setNotice("Your idea is ready in My projects.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Unable to save your project. Please try again.");
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    async function loadSession() {
+      try {
+        const response = await fetch("/api/cloudhike/auth/session", { cache: "no-store" });
+        if (!response.ok) return;
+        const session = await response.json() as { user?: AuthResult["user"] | null; credits?: number };
+        if (!active) return;
+        if (!session.user) {
+          const savedPrompt = window.sessionStorage.getItem("appforge-pending-prompt");
+          if (savedPrompt) {
+            setPrompt(savedPrompt);
+            pendingPrompt.current = savedPrompt;
+          }
+          return;
+        }
+        setAuthUser(session.user);
+        setCredits(Number.isInteger(session.credits) ? session.credits! : 0);
+        setIsSignedIn(true);
+        void loadProjects();
+        const queuedPrompt = window.sessionStorage.getItem("appforge-pending-prompt");
+        if (queuedPrompt) {
+          window.sessionStorage.removeItem("appforge-pending-prompt");
+          void continuePrompt(queuedPrompt);
+        }
+      } catch {
+        // The signed-out page remains available if the session check fails.
+      } finally {
+        if (active) setSessionLoaded(true);
+      }
+    }
+    void loadSession();
+    return () => { active = false; };
+  }, [continuePrompt, loadProjects]);
 
   useEffect(() => () => {
     objectUrls.current.forEach((url) => URL.revokeObjectURL(url));
@@ -69,14 +136,48 @@ export default function Home() {
 
   function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!prompt.trim()) return;
-    if (isSignedIn) {
-      const title = prompt.trim().split(/[.!?\n]/)[0].slice(0, 32) || "New project";
-      setProjects((current) => [{ title, description: prompt.trim(), tone: "blue", icon: "✦", updated: "Created just now" }, ...current]);
-      setNotice("Your new project is ready in My projects.");
-    } else {
-      setNotice("Your idea is ready to build. Sign in to save it as a project.");
+    const value = prompt.trim();
+    if (!value || !sessionLoaded) return;
+    if (!authUser) {
+      pendingPrompt.current = value;
+      setAuthMode("sign-up");
+      setAuthDialogOpen(true);
+      return;
     }
+    continuePrompt(value);
+  }
+
+  function completeAuthentication(result: AuthResult) {
+    setAuthUser(result.user);
+    setCredits(result.credits);
+    setIsSignedIn(true);
+    setAuthDialogOpen(false);
+    const queuedPrompt = pendingPrompt.current ?? window.sessionStorage.getItem("appforge-pending-prompt");
+    pendingPrompt.current = null;
+    window.sessionStorage.removeItem("appforge-pending-prompt");
+    if (queuedPrompt) void continuePrompt(queuedPrompt);
+    else void loadProjects();
+  }
+
+  function startSocialSignIn(provider: SocialProvider) {
+    if (pendingPrompt.current) {
+      window.sessionStorage.setItem("appforge-pending-prompt", pendingPrompt.current);
+    }
+    window.location.assign(`/api/cloudhike/auth/social/${provider}`);
+  }
+
+  async function signOut() {
+    await fetch("/api/cloudhike/auth/sign-out", { method: "POST" }).catch(() => undefined);
+    setAuthUser(null);
+    setCredits(0);
+    setIsSignedIn(false);
+    setProjects([]);
+    setNotice("");
+  }
+
+  function openAuth(mode: AuthMode) {
+    setAuthMode(mode);
+    setAuthDialogOpen(true);
   }
 
   function useSuggestion(value: string) {
@@ -98,10 +199,11 @@ export default function Home() {
             <a href="#projects" onClick={() => setMobileMenuOpen(false)}>My projects</a>
           </nav>
           <div className="nav-actions">
-            <button className="sign-in" onClick={() => { setIsSignedIn((value) => !value); setNotice(""); }}>
-              {isSignedIn ? <><span className="avatar">T</span><span>Tarun</span><ChevronDown size={14} /></> : "Sign in"}
+            {authUser && <span className="credit-count"><Sparkles size={13} />{credits} credits</span>}
+            <button className="sign-in" onClick={() => authUser ? signOut() : openAuth("sign-in")}>
+              {authUser ? <><span className="avatar">{authUser.name.slice(0, 1).toUpperCase()}</span><span>{authUser.name}</span><span className="sign-out-label">Sign out</span></> : "Sign in"}
             </button>
-            {!isSignedIn && <button className="nav-cta" onClick={() => setIsSignedIn(true)}>Get started <ArrowRight size={15} /></button>}
+            {!authUser && <button className="nav-cta" onClick={() => openAuth("sign-up")}>Get started <ArrowRight size={15} /></button>}
           </div>
           <button className="mobile-menu" aria-label="Toggle navigation" aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen((value) => !value)}>
             {mobileMenuOpen ? <X size={20} /> : <Menu size={20} />}
@@ -132,12 +234,12 @@ export default function Home() {
               <span className="tool-divider" />
               <span className="prompt-hint"><WandSparkles size={15} /> AI app builder</span>
             </div>
-            <button className="send-button" type="submit" disabled={!prompt.trim()} aria-label="Send prompt"><ArrowUp size={19} /></button>
+            <button className="send-button" type="submit" disabled={!prompt.trim() || !sessionLoaded} aria-label="Send prompt"><ArrowUp size={19} /></button>
           </div>
           <input ref={fileInput} type="file" multiple accept="image/*,.pdf,.txt,.md,.fig,.sketch" className="sr-only" onChange={addFiles} />
         </form>
         <div className="prompt-footnote"><span className="secure-dot" /> Start with a sentence. Refine as you go.</div>
-        {notice && <div className="notice" role="status"><Check size={15} />{notice}{!isSignedIn && <button onClick={() => setIsSignedIn(true)}>Sign in <ArrowRight size={13} /></button>}</div>}
+        {notice && <div className="notice" role="status"><Check size={15} />{notice}{!authUser && <button onClick={() => openAuth("sign-in")}>Sign in <ArrowRight size={13} /></button>}</div>}
 
         <div className="suggestions">
           <div className="suggestions-heading"><span>NEED A LITTLE INSPIRATION?</span><ArrowDown size={13} /></div>
@@ -149,8 +251,8 @@ export default function Home() {
         </div>
       </section>
 
-      <section className="projects-section" id={isSignedIn ? "projects" : "explore"}>
-        <div className="section-topline">
+      <section className="projects-section" id="projects">
+        <div className="section-topline" id="explore">
           <div>
             <div className="section-kicker">{isSignedIn ? "YOUR WORKSPACE" : "MADE WITH APPFORGE"}</div>
             <h2>{isSignedIn ? "My projects" : "A little inspiration"}</h2>
@@ -168,16 +270,25 @@ export default function Home() {
               {!isSignedIn && <button className="remix-button" aria-label={`Try ${project.title}`} onClick={() => useSuggestion(`Make an app inspired by ${project.title}: ${project.description}`)}><ArrowUp size={15} /></button>}
             </div>
             <div className="project-info"><div><h3>{project.title}</h3><p>{project.description}</p></div><button className="project-more" aria-label={`More about ${project.title}`}><ArrowRight size={16} /></button></div>
-            <div className="project-meta"><span><span className="mini-avatar">{isSignedIn ? "T" : ["J", "M", "A"][index % 3]}</span>{project.updated}</span><span className="project-type"><Code2 size={13} /> Mobile app</span></div>
+            <div className="project-meta"><span><span className="mini-avatar">{isSignedIn ? authUser?.name.slice(0, 1).toUpperCase() : ["J", "M", "A"][index % 3]}</span>{project.updated}</span><span className="project-type"><Code2 size={13} /> Mobile app</span></div>
           </article>)}
         </div>
-        {!isSignedIn && <div className="community-note"><span className="avatar-stack"><i>J</i><i>M</i><i>A</i><i>+</i></span><span>Join <b>12,000+</b> makers turning ideas into apps</span><button onClick={() => setIsSignedIn(true)}>Make yours <ArrowRight size={14} /></button></div>}
+        {!isSignedIn && <div className="community-note"><span className="avatar-stack"><i>J</i><i>M</i><i>A</i><i>+</i></span><span>Join <b>12,000+</b> makers turning ideas into apps</span><button onClick={() => openAuth("sign-up")}>Make yours <ArrowRight size={14} /></button></div>}
         {isSignedIn && projects.length === 0 && <div className="empty-projects"><div className="empty-icon"><LayoutDashboard size={22} /></div><h3>Your next idea starts here</h3><p>Tell AppForge what you’d like to make and your projects will show up here.</p><button onClick={() => document.getElementById("idea-prompt")?.focus()}>Describe an idea <ArrowRight size={14} /></button></div>}
       </section>
 
       <section className="how-section" id="how-it-works"><div className="how-inner"><div className="how-heading"><span className="section-kicker">SIMPLE BY DESIGN</span><h2>From idea to app,<br /><span>in a few words.</span></h2><p>No blank canvas. No steep learning curve. Just you and a good idea.</p></div><div className="steps"><div className="step"><span className="step-number">01</span><div className="step-icon"><MessageSquareText size={18} /></div><h3>Tell us what you imagine</h3><p>A sentence, a sketch, or a reference. Start wherever you are.</p></div><div className="step"><span className="step-number">02</span><div className="step-icon"><WandSparkles size={18} /></div><h3>Let AI make the first draft</h3><p>AppForge shapes your idea into a working mobile app.</p></div><div className="step"><span className="step-number">03</span><div className="step-icon"><ImagePlus size={18} /></div><h3>Make it yours</h3><p>Keep refining until it feels just right, then share it.</p></div></div></div></section>
 
       <footer className="footer"><a className="brand footer-brand" href="#home"><span className="brand-mark"><Layers3 size={17} strokeWidth={2.4} /></span><span>AppForge</span></a><span>Good ideas deserve to be apps.</span><a href="#home">Back to top ↑</a></footer>
+
+      <AuthDialog
+        open={authDialogOpen}
+        mode={authMode}
+        onOpenChange={setAuthDialogOpen}
+        onModeChange={setAuthMode}
+        onAuthenticated={completeAuthentication}
+        onSocialSignIn={startSocialSignIn}
+      />
 
       <style jsx>{`
         .appforge{--ink:#24252b;--muted:#858690;--line:#ececf0;--purple:#635bdf;--purple-dark:#5149c9;min-height:100vh;background:#fff;color:var(--ink);font-family:Arial,Helvetica,sans-serif;overflow:hidden}
