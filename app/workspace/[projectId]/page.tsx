@@ -18,5 +18,5 @@ export default async function ProjectWorkspace({ params }: { params: Promise<{ p
     eq(appProjects.id, projectId), eq(appProjects.userId, user.id),
   )).limit(1);
   if (!project) notFound();
-  return <Workspace title={project.title} prompt={project.description} />;
+  return <Workspace projectId={project.id} title={project.title} prompt={project.description} />;
 }
